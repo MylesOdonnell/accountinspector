@@ -6,7 +6,7 @@
    the user an Update button. Old caches are dropped on activate.
 
    Forget to bump VERSION and nobody gets the update. */
-const VERSION = "ai-2026-08-28-1";
+const VERSION = "ai-2026-08-28-2";
 const SHELL   = "shell-" + VERSION;
 const FONTS   = "fonts-v1";
 

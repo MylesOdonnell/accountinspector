@@ -119,6 +119,15 @@ textarea{min-height:70px; resize:vertical;}
 .toolbar{display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap;}
 .toolbar input[type=search]{flex:1; min-width:160px;}
 .empty{color:var(--muted); font-size:14px; padding:20px 0; text-align:center;}
+.btn.small{padding:6px 10px; font-size:12px;}
+.item-photo-row{display:flex; gap:6px; margin-top:8px;}
+.item-photo-row .btn{flex:0 0 auto;}
+.account-block{border-bottom:1px solid var(--border);}
+.account-block:last-child{border-bottom:none;}
+.account-block .account-row{border-bottom:none; cursor:pointer;}
+.checklist-editor{margin:0 0 12px 0; padding:10px; border:1px dashed var(--border); border-radius:8px;}
+.checklist-editor textarea{min-height:120px; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px;}
+.custom-badge{font-size:10px; color:var(--accent); font-weight:700;}
 .eyebrow{font-size:11px; font-weight:700; letter-spacing:.05em; text-transform:uppercase; color:var(--muted); display:block; margin-bottom:8px;}
 .section{margin-top:6px;}
 
@@ -195,8 +204,11 @@ textarea{min-height:70px; resize:vertical;}
       </div>
       <textarea id="inspFlagNote" placeholder="What needs follow-up?" style="display:none; margin-top:8px;"></textarea>
 
-      <label>Photos</label>
-      <input type="file" accept="image/*" capture="environment" multiple id="photoInput" style="display:block; width:100%;">
+      <label>Photos (general / overview)</label>
+      <div class="row2">
+        <button type="button" class="btn secondary" id="takePhotoBtn">📷 Take Photo</button>
+        <button type="button" class="btn secondary" id="pickPhotoBtn">🖼️ Choose Files</button>
+      </div>
       <div class="photo-thumbs" id="photoThumbs"></div>
 
       <button class="btn block" id="submitInspBtn">Submit Inspection</button>
@@ -299,6 +311,8 @@ textarea{min-height:70px; resize:vertical;}
 </div>
 
 <input type="file" id="restoreInput" accept="application/json,.json" hidden>
+<input type="file" id="cameraInput" accept="image/*" capture="environment" hidden>
+<input type="file" id="libraryInput" accept="image/*" multiple hidden>
 
 <script>
 "use strict";
@@ -511,7 +525,9 @@ function renderAccountPicker(){
 $("#accountSearch").addEventListener("input", renderAccountPicker);
 
 let selectedAccount = null;
-let pendingPhotos = []; // [{dataUrl, thumbUrl}]
+let pendingPhotos = []; // [{full, thumb}] - general/overview photos for this inspection
+let itemPhotos = {};    // { areaName: [{full, thumb}, ...] } - per-checklist-item photos
+let photoTarget = "general"; // "general" or an area name - set right before opening the camera/library input
 
 function selectAccount(id){
   const acct = ACCOUNTS.accounts.find(a => a.id === id);
@@ -525,8 +541,9 @@ function selectAccount(id){
     ? "Cleaner: " + acct.cleaner + (last ? " · Last inspected " + last.date : " · Never inspected")
     : (last ? "Last inspected " + last.date : "Never inspected");
   $("#inspDate").value = new Date().toISOString().slice(0,10);
-  renderChecklist();
   pendingPhotos = [];
+  itemPhotos = {};
+  renderChecklist();
   renderPhotoThumbs();
   $("#inspNotes").value = "";
   $("#inspFlag").checked = false;
@@ -535,6 +552,8 @@ function selectAccount(id){
 }
 $("#changeAccountBtn").addEventListener("click", () => {
   selectedAccount = null;
+  pendingPhotos = [];
+  itemPhotos = {};
   $("#formCard").style.display = "none";
   $("#pickAccountCard").style.display = "block";
 });
@@ -542,7 +561,8 @@ $("#changeAccountBtn").addEventListener("click", () => {
 /* ============================ checklist ============================ */
 function renderChecklist(){
   const area = $("#checklistArea");
-  const areas = DEFAULT_CHECKLIST;
+  const areas = (selectedAccount && selectedAccount.checklist && selectedAccount.checklist.length)
+    ? selectedAccount.checklist : DEFAULT_CHECKLIST;
   area.innerHTML = areas.map(a => (
     '<div class="checklist-item" data-area="' + escapeHtml(a) + '">' +
       '<div class="area">' + escapeHtml(a) + '</div>' +
@@ -552,9 +572,15 @@ function renderChecklist(){
         '<button type="button" class="sel-na" data-status="N/A">N/A</button>' +
       '</div>' +
       '<textarea placeholder="Note (optional)"></textarea>' +
+      '<div class="item-photo-row">' +
+        '<button type="button" class="btn secondary small" data-item-cam>📷 Photo</button>' +
+        '<button type="button" class="btn secondary small" data-item-lib>🖼️ Files</button>' +
+      '</div>' +
+      '<div class="photo-thumbs" data-item-thumbs></div>' +
     '</div>'
   )).join("");
   area.querySelectorAll(".checklist-item").forEach(item => {
+    const a = item.dataset.area;
     item.querySelectorAll(".status-options button").forEach(btn => {
       btn.addEventListener("click", () => {
         item.querySelectorAll(".status-options button").forEach(b => b.classList.remove("selected"));
@@ -563,24 +589,42 @@ function renderChecklist(){
         if (btn.dataset.status === "Needs Attention") item.classList.add("show-note");
       });
     });
+    item.querySelector("[data-item-cam]").addEventListener("click", () => { photoTarget = a; $("#cameraInput").click(); });
+    item.querySelector("[data-item-lib]").addEventListener("click", () => { photoTarget = a; $("#libraryInput").click(); });
   });
 }
 $("#inspFlag").addEventListener("change", e => {
   $("#inspFlagNote").style.display = e.target.checked ? "block" : "none";
 });
 
-/* ============================ photos ============================ */
-$("#photoInput").addEventListener("change", async e => {
-  const files = Array.from(e.target.files || []);
+/* ============================ photos ============================
+   One shared camera input and one shared library input, routed by
+   `photoTarget` ("general" or a checklist area name) - set right before
+   the input is opened by whichever button was clicked. Mirrors the
+   single-input-plus-"current target" pattern used for per-room photos
+   in the Busy Bidder app. */
+async function handleIncomingFiles(fileList){
+  const files = Array.from(fileList || []);
   for (const file of files){
     toast("Saving photo...");
     const full = await downscale(file, 1280, 0.62);
     const thumb = await downscale(file, 420, 0.55);
-    if (full) pendingPhotos.push({ full, thumb: thumb || full });
+    if (!full) continue;
+    if (photoTarget === "general"){
+      pendingPhotos.push({ full, thumb: thumb || full });
+    } else {
+      if (!itemPhotos[photoTarget]) itemPhotos[photoTarget] = [];
+      itemPhotos[photoTarget].push({ full, thumb: thumb || full });
+    }
   }
-  e.target.value = "";
-  renderPhotoThumbs();
-});
+  if (photoTarget === "general") renderPhotoThumbs();
+  else renderItemThumbs(photoTarget);
+}
+$("#cameraInput").addEventListener("change", e => { handleIncomingFiles(e.target.files); e.target.value = ""; });
+$("#libraryInput").addEventListener("change", e => { handleIncomingFiles(e.target.files); e.target.value = ""; });
+$("#takePhotoBtn").addEventListener("click", () => { photoTarget = "general"; $("#cameraInput").click(); });
+$("#pickPhotoBtn").addEventListener("click", () => { photoTarget = "general"; $("#libraryInput").click(); });
+
 function renderPhotoThumbs(){
   const wrap = $("#photoThumbs");
   wrap.innerHTML = pendingPhotos.map((p,i) => (
@@ -590,18 +634,49 @@ function renderPhotoThumbs(){
     btn.addEventListener("click", () => { pendingPhotos.splice(Number(btn.dataset.i),1); renderPhotoThumbs(); });
   });
 }
+function renderItemThumbs(area){
+  document.querySelectorAll("#checklistArea .checklist-item").forEach(item => {
+    if (item.dataset.area !== area) return;
+    const holder = item.querySelector("[data-item-thumbs]");
+    if (!holder) return;
+    const photos = itemPhotos[area] || [];
+    holder.innerHTML = photos.map((p,i) => (
+      '<div class="thumb"><img src="' + p.thumb + '"><button type="button" data-i="' + i + '">×</button></div>'
+    )).join("");
+    holder.querySelectorAll("button").forEach(btn => {
+      btn.addEventListener("click", () => {
+        itemPhotos[area].splice(Number(btn.dataset.i), 1);
+        renderItemThumbs(area);
+      });
+    });
+  });
+}
 
 /* ============================ submit ============================ */
 $("#submitInspBtn").addEventListener("click", async () => {
   if (!selectedAccount) return;
   const supervisor = $("#inspSupervisor").value.trim();
   if (!supervisor){ toast("Enter a supervisor name"); return; }
-  const checklist = Array.from(document.querySelectorAll("#checklistArea .checklist-item")).map(item => ({
-    area: item.dataset.area, status: item.dataset.status || "", note: item.querySelector("textarea").value.trim()
-  }));
 
   const btn = $("#submitInspBtn");
   btn.disabled = true; btn.textContent = "Saving...";
+
+  const checklist = [];
+  for (const item of document.querySelectorAll("#checklistArea .checklist-item")){
+    const a = item.dataset.area;
+    const itemPhotoIds = [];
+    for (const p of (itemPhotos[a] || [])){
+      const pid = uid();
+      const ok = await putPhoto(pid, { full: p.full, thumb: p.thumb });
+      if (ok) itemPhotoIds.push(pid);
+    }
+    checklist.push({
+      area: a,
+      status: item.dataset.status || "",
+      note: item.querySelector("textarea").value.trim(),
+      photos: itemPhotoIds,
+    });
+  }
 
   const photoIds = [];
   for (const p of pendingPhotos){
@@ -629,6 +704,8 @@ $("#submitInspBtn").addEventListener("click", async () => {
 
   toast("Inspection saved");
   selectedAccount = null;
+  pendingPhotos = [];
+  itemPhotos = {};
   $("#formCard").style.display = "none";
   $("#pickAccountCard").style.display = "block";
   btn.disabled = false; btn.textContent = "Submit Inspection";
@@ -651,6 +728,7 @@ async function renderHistory(){
 
   list.innerHTML = items.map(i => {
     const issues = (i.checklist||[]).filter(c => c.status && c.status !== "Pass" && c.status !== "N/A");
+    const itemsWithPhotos = (i.checklist||[]).filter(c => c.photos && c.photos.length);
     return (
       '<div class="insp-entry ' + (i.flagged ? "flagged" : "") + '" data-id="' + i.id + '">' +
         '<div class="top"><div class="acct">' + escapeHtml(i.accountName) + '</div>' +
@@ -661,6 +739,11 @@ async function renderHistory(){
         (i.flagged ? '<div class="tags"><span class="tag" style="background:var(--flag-bg); color:var(--flag);">⚑ Follow-up' +
           (i.flagNote ? ": " + escapeHtml(i.flagNote) : "") + '</span></div>' : '') +
         (i.notes ? '<div class="notes">' + escapeHtml(i.notes) + '</div>' : '') +
+        itemsWithPhotos.map((c, idx) =>
+          '<div class="hint" style="margin-top:8px; font-weight:600;">' + escapeHtml(c.area) + ' photos</div>' +
+          '<div class="photos" data-insp-id="' + i.id + '" data-item-index="' + idx + '"></div>'
+        ).join("") +
+        (i.photos && i.photos.length ? '<div class="hint" style="margin-top:8px; font-weight:600;">General photos</div>' : '') +
         '<div class="photos" data-photos="' + i.id + '"></div>' +
         '<div class="actions"><button class="btn secondary" data-act="email" data-id="' + i.id + '">Email</button></div>' +
       '</div>'
@@ -668,16 +751,32 @@ async function renderHistory(){
   }).join("");
 
   for (const i of items){
-    if (!i.photos || !i.photos.length) continue;
-    const holder = document.querySelector('[data-photos="' + i.id + '"]');
-    if (!holder) continue;
-    for (const pid of i.photos){
-      const rec = await getPhoto(pid);
-      if (!rec) continue;
-      const img = document.createElement("img");
-      img.src = rec.thumb || rec.full;
-      img.addEventListener("click", () => window.open(rec.full, "_blank"));
-      holder.appendChild(img);
+    if (i.photos && i.photos.length){
+      const holder = document.querySelector('[data-photos="' + i.id + '"]');
+      if (holder){
+        for (const pid of i.photos){
+          const rec = await getPhoto(pid);
+          if (!rec) continue;
+          const img = document.createElement("img");
+          img.src = rec.thumb || rec.full;
+          img.addEventListener("click", () => window.open(rec.full, "_blank"));
+          holder.appendChild(img);
+        }
+      }
+    }
+    const itemsWithPhotos = (i.checklist||[]).filter(c => c.photos && c.photos.length);
+    for (let idx = 0; idx < itemsWithPhotos.length; idx++){
+      const c = itemsWithPhotos[idx];
+      const holder = document.querySelector('[data-insp-id="' + i.id + '"][data-item-index="' + idx + '"]');
+      if (!holder) continue;
+      for (const pid of c.photos){
+        const rec = await getPhoto(pid);
+        if (!rec) continue;
+        const img = document.createElement("img");
+        img.src = rec.thumb || rec.full;
+        img.addEventListener("click", () => window.open(rec.full, "_blank"));
+        holder.appendChild(img);
+      }
     }
   }
 
@@ -698,11 +797,14 @@ function buildReport(i){
   lines.push("");
   lines.push("Checklist:");
   (i.checklist||[]).forEach(c => {
-    lines.push("  - " + c.area + ": " + (c.status || "(not set)") + (c.note ? " — " + c.note : ""));
+    lines.push("  - " + c.area + ": " + (c.status || "(not set)") + (c.note ? " — " + c.note : "") +
+      (c.photos && c.photos.length ? " [" + c.photos.length + " photo(s)]" : ""));
   });
   if (i.notes) { lines.push(""); lines.push("Notes: " + i.notes); }
   if (i.flagged) { lines.push(""); lines.push("FLAGGED FOR FOLLOW-UP: " + (i.flagNote || "(no detail given)")); }
-  if (i.photos && i.photos.length) { lines.push(""); lines.push("(" + i.photos.length + " photo(s) attached in the app - not included in this email; share from the app if needed.)"); }
+  const totalPhotos = (i.photos ? i.photos.length : 0) +
+    (i.checklist||[]).reduce((n,c) => n + (c.photos ? c.photos.length : 0), 0);
+  if (totalPhotos) { lines.push(""); lines.push("(" + totalPhotos + " photo(s) attached in the app - not included in this email; share from the app if needed.)"); }
   return lines.join("\n");
 }
 let emailTarget = null;
@@ -751,11 +853,66 @@ function renderFullAccountList(){
     .filter(a => a.name.toLowerCase().includes(q) || (a.cleaner||"").toLowerCase().includes(q))
     .sort((a,b) => a.name.localeCompare(b.name));
   if (!accounts.length){ list.innerHTML = '<div class="empty">No accounts match.</div>'; return; }
-  list.innerHTML = accounts.map(a => (
-    '<div class="account-row"><div><div class="name">' + escapeHtml(a.name) + '</div>' +
-    '<div class="sub">' + escapeHtml(a.cleaner||"") + (a.scheduleDetail ? " · " + escapeHtml(a.scheduleDetail) : "") + '</div></div>' +
-    lastBadge(a.id) + '</div>'
-  )).join("");
+  list.innerHTML = accounts.map(a => {
+    const isCustom = a.checklist && a.checklist.length;
+    const effective = isCustom ? a.checklist : DEFAULT_CHECKLIST;
+    return (
+      '<div class="account-block">' +
+        '<div class="account-row" data-toggle-id="' + a.id + '">' +
+          '<div><div class="name">' + escapeHtml(a.name) + '</div>' +
+          '<div class="sub">' + escapeHtml(a.cleaner||"") + (a.scheduleDetail ? " · " + escapeHtml(a.scheduleDetail) : "") +
+            (isCustom ? ' · <span class="custom-badge">CUSTOM CHECKLIST</span>' : '') + '</div></div>' +
+          lastBadge(a.id) +
+        '</div>' +
+        '<div class="checklist-editor" data-editor-id="' + a.id + '" style="display:none;">' +
+          '<label style="margin-top:0;">Checklist areas for this account (one per line)</label>' +
+          '<textarea data-checklist-input>' + escapeHtml(effective.join("\n")) + '</textarea>' +
+          '<div class="row2" style="margin-top:8px;">' +
+            '<button type="button" class="btn secondary" data-save-checklist="' + a.id + '">Save</button>' +
+            '<button type="button" class="btn secondary" data-reset-checklist="' + a.id + '">Reset to default</button>' +
+          '</div>' +
+        '</div>' +
+      '</div>'
+    );
+  }).join("");
+
+  list.querySelectorAll("[data-toggle-id]").forEach(row => {
+    row.addEventListener("click", () => {
+      const editor = list.querySelector('[data-editor-id="' + row.dataset.toggleId + '"]');
+      if (editor) editor.style.display = editor.style.display === "none" ? "block" : "none";
+    });
+  });
+  list.querySelectorAll("[data-save-checklist]").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.saveChecklist;
+      const editor = list.querySelector('[data-editor-id="' + id + '"]');
+      const lines = editor.querySelector("[data-checklist-input]").value
+        .split("\n").map(s => s.trim()).filter(Boolean);
+      const acct = ACCOUNTS.accounts.find(x => x.id === id);
+      if (acct && lines.length){
+        acct.checklist = lines;
+        saveAccounts();
+        toast("Checklist saved for " + acct.name);
+        renderFullAccountList();
+      } else {
+        toast("Enter at least one checklist area");
+      }
+    });
+  });
+  list.querySelectorAll("[data-reset-checklist]").forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.resetChecklist;
+      const acct = ACCOUNTS.accounts.find(x => x.id === id);
+      if (acct){
+        delete acct.checklist;
+        saveAccounts();
+        toast("Reset to the default checklist");
+        renderFullAccountList();
+      }
+    });
+  });
 }
 $("#acctListSearch").addEventListener("input", renderFullAccountList);
 $("#addAcctBtn").addEventListener("click", () => {
@@ -794,6 +951,12 @@ async function backupAll(){
     for (const pid of (i.photos||[])){
       const rec = await getPhoto(pid);
       if (rec) photos[pid] = rec;
+    }
+    for (const c of (i.checklist||[])){
+      for (const pid of (c.photos||[])){
+        const rec = await getPhoto(pid);
+        if (rec) photos[pid] = rec;
+      }
     }
   }
   const payload = {
